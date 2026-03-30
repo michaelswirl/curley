@@ -1,3 +1,9 @@
 node_modules/
 .env
 .DS_Store
+venv/
+logs/
+credentials/
+doe_calendar.pdf
+__pycache__/
+*.pyc

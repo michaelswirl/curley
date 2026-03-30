@@ -1,0 +1,15 @@
+[Unit]
+Description=Curley Family Second Brain Slack Bot
+After=network.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/root/curley
+ExecStart=/root/curley/venv/bin/python /root/curley/bot/slack_bot.py
+Restart=always
+RestartSec=10
+EnvironmentFile=/root/curley/.env
+
+[Install]
+WantedBy=multi-user.target

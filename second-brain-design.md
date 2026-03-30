@@ -337,21 +337,51 @@ A project is any temporary, multi-step effort with an end state.
 
 ---
 
-## 5. Input Layer
+## 5. Slack Architecture
 
 ### Channels
 
-| Channel | Who | Use Case |
-|---------|-----|----------|
-| Slack DM (Michael → Claude) | Michael | Primary input. Brain dumps, commands, approvals, decisions. |
-| Shared Slack channel | Michael & Ivy | Family stuff. Claude posts summaries, conflict resolutions, joint decisions here. |
-| Notion Inbox database | Either | Longer brain dumps, when you want to write more. |
+All channels live in one Slack workspace.
+
+| Channel | Type | Who | Purpose |
+|---------|------|-----|---------|
+| `#michael-claude` | Private | Michael + bot | Michael's personal line to Claude. Brain dumps, approvals, personal stuff. Receives his personalized morning briefing. |
+| `#ivy-claude` | Private | Ivy + bot | Ivy's personal line to Claude. Same capabilities as Michael's. Receives her personalized morning briefing. |
+| `#family` | Shared | Michael + Ivy + bot | Family-relevant items. Weekly reviews, meal plans, conflict resolutions. All shared items cross-post here. |
+| `#curley-dev` | Private | Michael + bot | System admin channel. Build/modify skills, debug issues, trigger deploys, test features, check system health. Claude runs in **dev mode** here — full system access, not the inbox processor. |
+| `#claude-log` | Bot only | Bot | Audit trail of every action Claude takes. For debugging. No human input processed. |
 
 ### Design Rules
 
-- **Zero thought about routing.** You dump raw text. Claude figures out where it goes.
+- **Zero thought about routing.** You dump raw text in your personal channel. Claude figures out where it goes.
 - **Slack is bidirectional.** Claude reports through Slack (briefings, alerts, confirmations) and takes commands through Slack (approvals, decisions, requests).
 - **Every input gets acknowledged.** Low-stakes: Claude confirms briefly. High-stakes: Claude asks for approval before acting.
+- **Responses go in threads.** When Claude processes a message, the response is threaded under the original message.
+- **Proactive messages are new posts.** Briefings, alerts, and scheduled outputs are top-level messages, not threaded.
+- **Cross-posting.** Items that affect both Michael and Ivy are posted to `#family` in addition to the relevant personal channel.
+
+### Slack Bot Architecture
+
+The bot is a **Python service using `slack-bolt` with Socket Mode**, running as a `systemd` service on the VPS.
+
+**Message routing by channel:**
+
+| Source Channel | Behavior |
+|---------------|----------|
+| `#michael-claude` | Run Inbox Processor with `user=Michael` context. Responses threaded. |
+| `#ivy-claude` | Run Inbox Processor with `user=Ivy` context. Responses threaded. |
+| `#family` | Identify sender, run Inbox Processor with sender context. Responses threaded. |
+| `#curley-dev` | **Dev mode.** Full system access — build skills, debug, test, deploy. Not routed through Inbox Processor. |
+| `#claude-log` | No processing. Write-only channel for audit trail. |
+
+**Bot responsibilities:**
+- Listen for new messages in all configured channels via Socket Mode
+- Route to correct processing mode based on channel
+- Invoke Claude Code CLI with message content + appropriate skill context
+- Thread all responses under the triggering message
+- Post proactive messages (briefings, alerts) as new top-level posts
+- Log every action to `#claude-log`
+- Rate limit if needed (ignore emoji reactions, bot's own messages)
 
 ---
 
@@ -463,7 +493,7 @@ APPROVAL: Can create tasks, shopping items, enrich pages freely.
 #### Skill 2: Morning Briefing
 
 ```
-PURPOSE: Generate daily overview at 6:00am
+PURPOSE: Generate TWO personalized daily overviews at 6:00am
 READS FROM: Google Calendar (today + tomorrow), Tasks (due today, overdue),
             Projects (active), Shopping (pending count), People (childcare
             schedule), Cowork Queue (pending)
@@ -471,17 +501,21 @@ TRIGGER: Scheduled — 6:00am daily
 LOGIC:
   1. Pull today's calendar events
   2. Check childcare coverage — is today a grandma day? Any exceptions?
-  3. List tasks due today or overdue
+  3. List tasks due today or overdue (per assignee)
   4. Flag any conflicts or gaps
   5. Note any pending decisions waiting for response
   6. Check if shopping list is accumulating
-  7. Format and post to Slack + update Notion dashboard
+  7. Generate Michael's briefing → post to #michael-claude
+  8. Generate Ivy's briefing → post to #ivy-claude
+  9. Shared family items appear in both AND cross-post to #family
+  10. Update Notion dashboard
 WRITES TO: Notion dashboard (today's view)
-OUTPUTS: Slack DM to Michael
+OUTPUTS: #michael-claude (Michael's briefing), #ivy-claude (Ivy's briefing),
+         #family (shared items)
 APPROVAL: Read-only. Never modifies anything.
 ```
 
-**Briefing format:**
+**Michael's briefing format (→ #michael-claude):**
 
 ```
 Good morning Michael.
@@ -490,12 +524,35 @@ TODAY — [Day], [Date]
 
 📅 Calendar:
 - Ella → [grandma] ([dropoff/pickup details])
-- You: [schedule]
+- You: School 7:00–1:50
 - Ivy: [schedule]
 - [Any other events]
 
-📋 Due today:
-- [Tasks]
+📋 Your tasks due today:
+- [Michael's tasks]
+
+🚨 Heads up:
+- [Conflicts, gaps, upcoming issues]
+
+⏳ Waiting on:
+- [Pending decisions]
+```
+
+**Ivy's briefing format (→ #ivy-claude):**
+
+```
+Good morning Ivy.
+
+TODAY — [Day], [Date]
+
+📅 Calendar:
+- Ella → [grandma] ([dropoff/pickup details])
+- You: [School 7:20–3:20 Mon / 8:00–2:20 Tue–Fri]
+- Michael: [schedule]
+- [Any other events]
+
+📋 Your tasks due today:
+- [Ivy's tasks]
 
 🚨 Heads up:
 - [Conflicts, gaps, upcoming issues]
@@ -522,7 +579,9 @@ LOGIC:
   8. Check if date night should be suggested (track cadence)
   9. Review active projects — anything stalling?
 WRITES TO: Meals (proposed plan), Shopping (meal ingredients), Dashboard
-OUTPUTS: Slack DM to Michael with full review
+OUTPUTS: #family (full weekly review, meal plan, shared items),
+         #michael-claude (Michael's personalized task summary),
+         #ivy-claude (Ivy's personalized task summary)
 APPROVAL: Can create meal entries and shopping items freely.
           Date night suggestion and people contact requires approval.
 ```
@@ -560,12 +619,15 @@ LOGIC:
   3. If conflict found:
      a. Identify who's affected
      b. Generate resolution options
-     c. Message affected person(s) in Slack
+     c. Route alert to affected person's channel:
+        - Michael only → #michael-claude
+        - Ivy only → #ivy-claude
+        - Both affected → #family
      d. Wait for response
      e. Execute chosen resolution
-     f. Confirm
+     f. Confirm in same channel
 WRITES TO: Tasks (if coverage task needed), People pages (schedule context)
-OUTPUTS: Slack messages with resolution options
+OUTPUTS: Conflict alerts routed to affected person's channel (or #family if both)
 APPROVAL: Always asks before resolving. Never auto-resolves.
 ```
 
@@ -759,13 +821,13 @@ WRITES TO: Tasks, Wiki (Buddy), Google Calendar
 
 | Time | Skill | Action |
 |------|-------|--------|
-| 6:00am daily | Morning Briefing | Daily overview → Slack DM + Dashboard |
+| 6:00am daily | Morning Briefing | Personalized briefings → #michael-claude + #ivy-claude + shared items to #family + Dashboard |
 | Ongoing | Inbox Processor | Processes Slack messages and Notion inbox entries |
 | Ongoing | Context Enricher | Accumulates knowledge from all interactions |
 | On calendar change | Conflict Resolver | Checks for conflicts, alerts via Slack |
 | Wednesday afternoon | Shopping Manager | Aggregates shopping list, proposes cart |
 | Sunday 7:00am | Fantasy Football | Lineup recommendations (season only) |
-| Sunday 7:00pm | Weekly Review | Week summary, next week preview, meal plan |
+| Sunday 7:00pm | Weekly Review | Full review → #family, personalized task summaries → personal channels |
 | Sunday 7:00pm | Childcare Monitor | 2-week childcare coverage lookahead |
 | Tuesday 9:00pm | Fantasy Football | Waiver wire recommendations (season only) |
 
@@ -863,7 +925,15 @@ The more you use the system, the more context accumulates, the better Claude's s
 - [ ] MCP servers configured: Notion, Google Calendar, Slack
 - [ ] Claude Code running on Linux VPS
 - [ ] Cowork configured on always-on desktop
-- [ ] Slack channels created (Michael DM + shared family channel)
+- [ ] Slack workspace configured with all 5 channels (#michael-claude, #ivy-claude, #family, #curley-dev, #claude-log)
+
+**Slack setup:**
+- [ ] Create Slack app with Socket Mode enabled
+- [ ] Configure bot scopes: `chat:write`, `channels:history`, `groups:history`, `im:history`, `channels:read`, `groups:read`, `users:read`, `files:read`, `files:write`
+- [ ] Subscribe to message events: `message.channels`, `message.groups`, `message.im`
+- [ ] Create all 5 channels and invite bot
+- [ ] Build Python bot service (`slack-bolt` + Socket Mode)
+- [ ] Deploy as `systemd` service on VPS
 
 **Seed initial data:**
 - [ ] People database populated with family map
@@ -941,12 +1011,11 @@ Claude Code CLI on the VPS is the execution engine. It connects to MCP servers f
 
 **MCP servers (persistent processes on VPS):**
 
-| Server | Purpose |
-|--------|---------|
-| Notion MCP | Read/write all databases and pages |
-| Google Calendar MCP | Read/write calendar events |
-| Slack MCP | Read/send messages |
-| Gmail MCP (optional) | Read/send emails |
+| Server | Command | Purpose |
+|--------|---------|---------|
+| Notion MCP | `notion-mcp-server` | Read/write all databases and pages |
+| Slack MCP | `mcp-server-slack` | Read/send messages |
+| Google Workspace | `gws mcp` | Calendar, Gmail, Drive, Sheets, Docs, Tasks |
 
 **Scheduled skills via cron:**
 
@@ -972,15 +1041,23 @@ Claude Code CLI on the VPS is the execution engine. It connects to MCP servers f
 
 **Event-triggered skills via Slack bot:**
 
-A Slack bot runs on the VPS, listening for messages in Michael's DM channel and the shared family channel. When a message arrives, it immediately invokes Claude Code CLI with the message content and the Inbox Processor skill instructions.
+A Python bot (`slack-bolt` + Socket Mode) runs on the VPS as a `systemd` service, listening for messages in all 5 channels. When a message arrives, it routes based on channel:
 
-The Slack bot is the **primary trigger** for real-time processing. No polling delay — when you message Claude in Slack, it processes immediately.
+- `#michael-claude` / `#ivy-claude` → Invoke Claude Code CLI with Inbox Processor + user context
+- `#family` → Identify sender, invoke Inbox Processor with sender context
+- `#curley-dev` → Invoke Claude Code CLI in dev mode (full system access)
+- `#claude-log` → No processing (write-only audit trail)
 
-**Slack bot responsibilities:**
-- Listen for new messages in configured channels
-- Invoke Claude Code with message content + skill context
-- Handle threading (keep conversations in threads)
-- Rate limit if needed (don't invoke Claude Code for every emoji reaction)
+The Slack bot is the **primary trigger** for real-time processing. No polling delay — Socket Mode means instant delivery.
+
+**Bot responsibilities:**
+- Listen for new messages in all configured channels via Socket Mode
+- Route to correct processing mode based on channel
+- Invoke Claude Code CLI with message content + appropriate skill context
+- Thread all responses under the triggering message
+- Post proactive messages (briefings, alerts) as new top-level posts
+- Log every action to `#claude-log`
+- Rate limit if needed (ignore emoji reactions, bot's own messages)
 
 ### Mac Desktop — Cowork Only
 
@@ -1201,9 +1278,8 @@ Meals ──→ Shopping (auto-generated ingredients)
 | MCP Server | Purpose | Runs On |
 |------------|---------|---------|
 | Notion MCP | Read/write all databases and pages | Linux VPS |
-| Google Calendar MCP | Read/write calendar events | Linux VPS |
 | Slack MCP | Read/send messages | Linux VPS |
-| Gmail MCP (optional) | Read/send emails | Linux VPS |
+| Google Workspace CLI (`gws mcp`) | Calendar, Gmail, Drive, Sheets, Docs, Tasks | Linux VPS |
 
 ## Appendix D: Key Design Decisions
 
@@ -1218,9 +1294,10 @@ Meals ──→ Shopping (auto-generated ingredients)
 | Grocery integration | Instacart via Cowork | No API available, browser automation |
 | Calendar | Google Calendar (existing) | Already in use, good API |
 | Bill pay | Excluded | Handled separately |
-| Wife engagement | Passive — dashboard + occasional Slack | System works with only Michael operating it |
+| Wife engagement | Own private channel (#ivy-claude) + personalized briefings + #family | System works with only Michael operating it, but Ivy has her own line to Claude |
 | Infrastructure split | VPS for API/Claude Code, Mac desktop for Cowork | Clean separation of concerns |
-| Inbox trigger | Slack bot (instant) | Real-time processing, no polling delay |
+| Slack inbox trigger | Slack bot (instant, Socket Mode) | Real-time processing via `slack-bolt` Socket Mode, no polling delay |
+| Dev channel | Same Slack workspace (`#curley-dev`) | Single workspace keeps everything together, channel routing handles separation |
 | Cowork queue watcher | Manual for now, automate later | Get core system working before adding complexity |
 | Voice integration | Future phase via Home Assistant | Requires Home Assistant as bridge for two-way voice. Deferred. |
 | Google Home automations | Future phase via Home Assistant | Home Assistant replaces Google Home app for automation + enables Claude voice bridge. Two birds, one stone. |
